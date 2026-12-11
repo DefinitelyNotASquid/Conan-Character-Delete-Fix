@@ -1,0 +1,5 @@
+out/
+release/
+*.log
+bin/
+obj/
