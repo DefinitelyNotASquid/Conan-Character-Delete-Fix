@@ -7,6 +7,8 @@ servers only (you need access to the server's files).
 **Supported game build:** Steam build **27294868** (11 December 2026). On any other build the file does nothing
 and the server runs as normal.
 
+See reports from here: https://forums.funcom.com/t/character-loss-after-todays-patch-servers-1050-1014-1051/304571/10
+
 ## What's going on
 
 Build 27294868 moves every player account from its old ID (`A-…` in the `account` table) to a new Funcom
@@ -49,6 +51,14 @@ one from the race: it holds the player's new ID and has no characters.
   so an admin can sort it out by hand. The fix never lets the game delete an account.
 
 Logins without the race, and accounts that have already converted, aren't touched at all.
+
+This is what an effected player will see:
+<img width="1121" height="444" alt="image" src="https://github.com/user-attachments/assets/8df866c0-4698-4011-9279-4ed9e67cd098" />
+
+And then kicked:
+<img width="936" height="478" alt="image" src="https://github.com/user-attachments/assets/42049aef-0c27-497a-87da-70910f23d8b7" />
+
+Account is then restored.
 
 ### Is it safe?
 
