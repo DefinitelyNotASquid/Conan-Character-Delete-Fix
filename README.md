@@ -1,13 +1,25 @@
 # Account rescue fix for Conan Exiles dedicated servers
 
-A single drop-in file, `winmm.dll`, that stops build 27294868 from deleting players' accounts and characters
-on their first login after the update. It needs no installer, service, website or config. Self-hosted Windows
-servers only (you need access to the server's files).
+A single drop-in file, `winmm.dll`, that protects players' accounts and characters on their first login after the
+December 2026 account conversion. On build 27294868 it stops the game from deleting them, and on build 27317456 it
+stops players from being dropped onto an empty account. It needs no installer, service, website or config.
+Self-hosted Windows servers only (you need access to the server's files).
 
-**Supported game build:** Steam build **27294868** (11 December 2026). On any other build the file does nothing
-and the server runs as normal.
+**Supported game builds:** Steam build **27294868** (11 December 2026) and **27317456** (12 December 2026). On any
+other build the file does nothing and the server runs as normal.
 
-See reports from here: https://forums.funcom.com/t/character-loss-after-todays-patch-servers-1050-1014-1051/304571/10
+## Build 27317456: Funcom's change
+
+Funcom's 12 December patch stops the deletion: a new console variable, `dw.Account.DeleteBrokenAccounts`, is
+off by default. But the race that caused it is still there, and the game now resolves it the other way. It picks
+the newest account for the player's Steam ID, which is the empty one the join just made. So a player who hits the
+race isn't deleted any more: **they're sent to character creation, and their real characters stay in the database,
+hidden on their old account.** Stock 27317456 logs nothing unusual for this. It just looks like a new player.
+
+With this fix installed, the player is converted onto their old account instead, sees the same "Account updated"
+message, and is kicked so they rejoin onto their character. A player who was already stranded before you
+installed the fix is rescued on their next login too, as long as they haven't created a new character in the
+meantime.
 
 ## What's going on
 
@@ -52,19 +64,14 @@ one from the race: it holds the player's new ID and has no characters.
 
 Logins without the race, and accounts that have already converted, aren't touched at all.
 
-This is what an effected player will see:
-<img width="1121" height="444" alt="image" src="https://github.com/user-attachments/assets/8df866c0-4698-4011-9279-4ed9e67cd098" />
-
-And then kicked:
-<img width="936" height="478" alt="image" src="https://github.com/user-attachments/assets/42049aef-0c27-497a-87da-70910f23d8b7" />
-
-Account is then restored.
-
 ### Is it safe?
 
 - Every game address the fix uses is found at startup from the game's own code and checked byte for byte.
-  The fix also checks that the server executable is exactly build 27294868. If anything doesn't match, for
-  example after Funcom patches the game, the fix writes why to its log and does nothing.
+  The fix also checks that the server executable is exactly build 27294868 or 27317456. If anything doesn't
+  match, for example after Funcom patches the game again, the fix writes why to its log and does nothing.
+- On 27317456 it only steps in when the player's account has no characters and exactly one older account with
+  their Steam ID and an old-style ID (`A-…`) has characters. For any other login it reads the database once and
+  changes nothing.
 - The empty account is removed with one guarded SQL statement in a transaction. It only deletes a row that
   holds the new ID and has no characters, and it must change exactly one row, or nothing is committed. The
   conversion itself is the game's own SQL. It uses Windows' built-in SQLite (`System32\winsqlite3.dll`).
@@ -74,6 +81,8 @@ Account is then restored.
   inserted, which is exactly what the race leaves behind):
   - **Rescue:** the character kept every row, the player saw the message, was kicked and rejoined onto it.
   - **Conflict** (the empty account given a character first): nothing was deleted.
+- Tested the same way on a build 27317456 server: the player loaded their old character with every inventory
+  row, saw the message, was kicked, and rejoined normally.
 
 ## Install
 
@@ -92,7 +101,7 @@ put that full path on the first line of a text file named `AccountRescueFix.data
 About 30 seconds after the server starts, `AccountRescueFix.log` appears next to `winmm.dll`. Look for:
 
 ```
-Fix armed: a player joining before VerifyIdentity can no longer lose their account (decision function 0x44bc9f0, database ...\game_0.db)
+Fix armed: a player joining before VerifyIdentity can no longer lose their account (decision function 0x44bca90, database ...\game_0.db)
 Kick armed: a rescued player is told why, then kicked so they rejoin onto their character
 ```
 
@@ -106,7 +115,10 @@ Kick done: uid D10BCC6C0F8D0DE8 (they rejoin onto their old character)
 If you see `Fix off, server runs unchanged: ...` instead, the fix found something it didn't expect and isn't
 active. The most common cause is a different game build.
 
-If you see `Delete BLOCKED, nothing deleted: ...`, the player's two accounts need an admin. Stop the server.
+The decision function is `0x44bca90` on 27317456 and `0x44bc9f0` on 27294868.
+
+If you see `Delete BLOCKED, nothing deleted: ...` (27294868) or `Stranded login NOT rescued, nothing changed: ...`
+(27317456), the player's two accounts need an admin. Stop the server.
 Then either delete the new account, if its characters don't matter, or move its characters. Finally set the old
 account's `user` to the new ID shown in the log line.
 
@@ -126,8 +138,9 @@ Stop the server, delete `winmm.dll` (and `AccountRescueFix.log` if you like), th
 
 ## When Funcom fixes it
 
-Once Funcom ships a game update, this file switches itself off because the build no longer matches. Remove it
-when convenient. A workaround that doesn't need this fix is also going around the forums: put each player's new
+Funcom's 27317456 patch stops the deletion but not the race (see above), so the fix is still worth running on
+it. Leave `dw.Account.DeleteBrokenAccounts` off. After any later game update, this file switches itself off
+because the build no longer matches. Remove it when convenient. A workaround that doesn't need this fix is also going around the forums: put each player's new
 ID into `account.user` before they log in. But you can only do that once you know the new IDs.
 
 ## Building from source

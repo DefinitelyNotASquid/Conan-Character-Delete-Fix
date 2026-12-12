@@ -1,4 +1,6 @@
-// Account rescue for the Conan Exiles dedicated server, Steam build 27294868 (11 December 2026).
+// Account rescue for the Conan Exiles dedicated server, Steam builds 27294868 (11 December 2026) and 27317456
+// (12 December 2026; that build no longer deletes, but the same race strands the player on the empty account, see
+// RemoveStrandedNewAccount).
 //
 // One self-contained winmm.dll. Windows loads it from the server's Win64 folder in place of the system
 // winmm.dll; every winmm call the server makes is forwarded to the real System32 winmm.dll unchanged.
@@ -42,7 +44,10 @@
 #endif
 
 namespace {
-constexpr const char *approvedExecutable = "6bfdefbd5b1d8902731230b52d0e714c61b18a93cbc55d90310566053ab8060e";
+// Steam build 27294868 (11 Dec 2026) and 27317456 (12 Dec 2026).
+constexpr std::array<const char *, 2> approvedExecutables{
+    "6bfdefbd5b1d8902731230b52d0e714c61b18a93cbc55d90310566053ab8060e",
+    "fae4a25c7458b0ea52c6f4738e53c2b979d89ccf682fc5eac80f8137a8daeeb8"};
 
 HMODULE self;
 std::filesystem::path directory;
@@ -1167,10 +1172,49 @@ int RemoveEmptyNewAccount(int64_t p, int64_t m, const std::string &uid) {
     db.Commit();
     return static_cast<int>(pCharacters);
 }
+// Build 27317456 no longer deletes, but its lookup takes the newest row for the platform id, so in the race it
+// finds the empty new row for both ids (P == M): the player lands on character creation and their characters stay
+// hidden on the old row. This finds that old row: M has no characters, and exactly one other row for the same
+// platform id with an old-style user ("A-..." or the platform id) and at least one character exists. M is then
+// removed as above and the old row's id returned. 0 for an ordinary login (one read, no write). Throws when it
+// looks stranded but something doesn't add up.
+int64_t RemoveStrandedNewAccount(int64_t m, const std::string &uid, const std::string &platformId,
+                                 int &oldCharacters) {
+    if (platformId.empty())
+        return 0;
+    SqliteDb db(database);
+    if (db.Run("SELECT count(*) FROM characters WHERE playerId = ?1", {std::to_string(m)}) != 0)
+        return 0;
+    const std::string oldRows = "FROM account WHERE platformId = ?1 AND id <> ?2 AND user IS NOT ?3 AND "
+                                "(user LIKE 'A-%' OR user = ?1 OR user = 'PF' || ?1)";
+    if (db.Run(("SELECT count(*) " + oldRows).c_str(), {platformId, m, uid}) == 0)
+        return 0;
+    db.Begin();
+    if (db.Run(("SELECT count(*) " + oldRows).c_str(), {platformId, m, uid}) != 1)
+        Fail("several_old_accounts");
+    auto old = db.Run(("SELECT id " + oldRows).c_str(), {platformId, m, uid});
+    oldCharacters = static_cast<int>(db.Run("SELECT count(*) FROM characters WHERE playerId = ?1", {std::to_string(old)}));
+    if (oldCharacters == 0)
+        return 0; // nothing to bring back; the destructor rolls back
+    if (old > m)
+        Fail("old_account_newer");
+    if (db.Run("SELECT count(*) FROM account WHERE id = ?1 AND user = ?2", {m, uid}) != 1)
+        Fail("new_account_not_found_with_uid");
+    int changed = 0;
+    db.Run("DELETE FROM account WHERE id = ?1 AND user = ?2 AND NOT EXISTS "
+           "(SELECT 1 FROM characters WHERE playerId = ?3)",
+           {m, uid, std::to_string(m)}, &changed);
+    if (changed != 1)
+        Fail("new_account_delete_changed:" + std::to_string(changed));
+    db.Commit();
+    return old;
+}
 void AccountDecideHook(void *ctx, int64_t *ids) {
-    if (rescueOff || !ctx || !ids || ids[0] == 0 || ids[1] == 0 || ids[0] == ids[1])
+    if (rescueOff || !ctx || !ids || ids[0] == 0 || ids[1] == 0)
         return originalAccountDecide(ctx, ids); // nothing to do, or the normal swap: untouched
-    const int64_t p = ids[0], m = ids[1];
+    const bool stranded = ids[0] == ids[1];
+    int64_t p = ids[0];
+    const int64_t m = ids[1];
     std::string uid, platformId, problem;
     int pCharacters = -1;
     try {
@@ -1178,11 +1222,22 @@ void AccountDecideHook(void *ctx, int64_t *ids) {
         platformId = ReadEngineString(reinterpret_cast<uintptr_t>(ctx) + 0x08);
         if (uid.empty())
             Fail("no_uid");
-        pCharacters = RemoveEmptyNewAccount(p, m, uid);
+        if (stranded) {
+            p = RemoveStrandedNewAccount(m, uid, platformId, pCharacters);
+            if (!p)
+                return originalAccountDecide(ctx, ids); // an ordinary login of a converted account
+        } else
+            pCharacters = RemoveEmptyNewAccount(p, m, uid);
     } catch (const std::exception &e) {
         problem = e.what();
     } catch (...) {
         problem = "unknown_error";
+    }
+    if (stranded && !problem.empty()) {
+        originalAccountDecide(ctx, ids); // nothing was changed; the game carries on as stock
+        Write("Stranded login NOT rescued, nothing changed: new account " + std::to_string(m) + ", uid " + uid +
+              ", platform " + platformId + ": " + problem + ". Left for an admin.");
+        return;
     }
     if (problem.empty()) {
         // The game's own swap (UPDATE account SET user = <uid> WHERE id = P); its login continuation gets P.
@@ -1306,12 +1361,17 @@ void FindAccountDecision() {
     if (!CodeMatches(function, {0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
                                 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, -1, -1, -1, -1, 0x48, 0x81, 0xec}))
         Fail("decision_prologue_mismatch");
-    // mov rax,[rdx] (P); lea r13,[rdx+8] (&M); test rax,rax; jz out; cmp rax,[r13]; jz out
+    // 27294868: mov rax,[rdx] (P); lea r13,[rdx+8] (&M); test rax,rax; jz out; cmp rax,[r13]; jz out
+    // 27317456: mov rcx,[rdx] (P); test rcx,rcx; jz out; mov rax,[rdx+8] (M); cmp rcx,rax; jz out
     if (count({0x48, 0x8b, 0x02, 0x4c, 0x8d, 0x6a, 0x08, 0x48, 0x85, 0xc0, 0x0f, 0x84, -1, -1, -1, -1, 0x49, 0x3b,
-               0x45, 0x00, 0x0f, 0x84}) != 1)
+               0x45, 0x00, 0x0f, 0x84}) +
+            count({0x48, 0x8b, 0x0a, 0x48, 0x85, 0xc9, 0x0f, 0x84, -1, -1, -1, -1, 0x48, 0x8b, 0x42, 0x08, 0x48, 0x3b,
+                   0xc8, 0x0f, 0x84}) !=
+        1)
         Fail("decision_entry_checks_mismatch");
-    // cmp qword [r13],0; jz swap
-    if (count({0x49, 0x83, 0x7d, 0x00, 0x00, 0x0f, 0x84}) != 1)
+    // 27294868: cmp qword [r13],0; jz swap. 27317456: cmp qword [r12+8],0; jz swap
+    if (count({0x49, 0x83, 0x7d, 0x00, 0x00, 0x0f, 0x84}) + count({0x49, 0x83, 0x7c, 0x24, 0x08, 0x00, 0x0f, 0x84}) !=
+        1)
         Fail("decision_swap_check_mismatch");
     // The log lines read the UID (FString count at ctx+0x20) and the platform id (count at ctx+0x10) via r14 = ctx.
     if (count({0x41, 0x83, 0x7e, 0x20, 0x00}) < 1 || count({0x41, 0x83, 0x7e, 0x10, 0x00}) < 1)
@@ -1351,8 +1411,8 @@ DWORD WINAPI Run(void *) {
             return 0;
         }
         auto hash = HashExecutable();
-        if (hash != approvedExecutable) {
-            Write("Server executable is not Steam build 27294868 (SHA-256 " + hash +
+        if (std::find(approvedExecutables.begin(), approvedExecutables.end(), hash) == approvedExecutables.end()) {
+            Write("Server executable is not Steam build 27294868 or 27317456 (SHA-256 " + hash +
                   "): fix off, server runs unchanged");
             return 0;
         }
